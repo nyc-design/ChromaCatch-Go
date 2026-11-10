@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import time
+from collections import OrderedDict, deque
 from datetime import datetime
 from pathlib import Path
 
@@ -52,6 +53,11 @@ class SniperService:
         self._watch_blocks_path = Path(settings.watch_blocks_path)
         self._active_client_id: str | None = settings.location_client_id
         self._reveal_attempted_message_ids: set[str] = set()
+        # A spawn post carries the name, IVs and despawn time but hides the
+        # coordinates behind a Reveal button; the reply to the click carries
+        # only the coordinates. Remember each post so the two can be joined.
+        self._spawn_posts: OrderedDict[str, tuple[dict, float | None]] = OrderedDict()
+        self._reveals_awaiting_reply: deque[str] = deque()
 
     # --------- Watch blocks ---------
 
@@ -281,6 +287,10 @@ class SniperService:
                 if not callable(click):
                     continue
                 try:
+                    # Queued before the click: the reply can arrive before
+                    # click() returns.
+                    if message_id:
+                        self._reveals_awaiting_reply.append(message_id)
                     await click()
                     if message_id:
                         self._reveal_attempted_message_ids.add(message_id)
@@ -289,6 +299,8 @@ class SniperService:
                 except Exception as exc:
                     if message_id:
                         self._reveal_attempted_message_ids.add(message_id)
+                        if message_id in self._reveals_awaiting_reply:
+                            self._reveals_awaiting_reply.remove(message_id)
                     logger.warning(
                         "Failed clicking reveal button for message=%s: %s",
                         message_id or "<unknown>",
@@ -308,6 +320,7 @@ class SniperService:
         source: str,
         source_message_id: str | None,
         reference_time: object = None,
+        spawn_post: tuple[dict, float | None] | None = None,
     ) -> None:
         matching_block = self._find_user_matching_block(server_id, channel_id, user_id)
         if matching_block is None:
@@ -324,6 +337,10 @@ class SniperService:
             flattened,
             reference_time=parsed_reference_time,
         )
+        if spawn_post is not None:
+            post_metadata, post_despawn = spawn_post
+            metadata = {k: v if v is not None else post_metadata.get(k) for k, v in metadata.items()}
+            despawn_epoch = despawn_epoch if despawn_epoch is not None else post_despawn
 
         geofence = matching_block.geofence
         if geofence is not None:
@@ -398,7 +415,19 @@ class SniperService:
             components.append(row_data)
 
         flattened = flatten_discord_message_parts(content, embeds, components)
+        message_id = str(getattr(message, "id", "") or "")
         if extract_coordinate(flattened) is None:
+            if message_id and message_id not in self._spawn_posts:
+                created = getattr(message, "created_at", None)
+                self._spawn_posts[message_id] = (
+                    parse_spawn_metadata(flattened),
+                    parse_despawn_epoch(
+                        flattened,
+                        reference_time=created if isinstance(created, datetime) else None,
+                    ),
+                )
+                while len(self._spawn_posts) > self.settings.queue_max:
+                    self._spawn_posts.popitem(last=False)
             await self._maybe_click_reveal_button(message)
             return
 
@@ -408,6 +437,32 @@ class SniperService:
             user_id=user_id,
             flattened=flattened,
             source="discord",
-            source_message_id=str(getattr(message, "id", "")) or None,
+            source_message_id=message_id or None,
             reference_time=getattr(message, "created_at", None),
+            spawn_post=self._spawn_post_for(message),
         )
+
+    def _spawn_post_for(self, reply: object) -> tuple[dict, float | None] | None:
+        """The spawn post a coordinates-only reveal reply belongs to, if any."""
+        candidates = {
+            "reference": getattr(getattr(reply, "reference", None), "message_id", None),
+            "interaction": getattr(
+                getattr(reply, "interaction_metadata", None), "interacted_message_id", None
+            ),
+            # The post itself, edited to show its coordinates.
+            "edit": getattr(reply, "id", None),
+        }
+        for how, candidate in candidates.items():
+            post_id = str(candidate or "")
+            if post_id in self._spawn_posts:
+                if post_id in self._reveals_awaiting_reply:
+                    self._reveals_awaiting_reply.remove(post_id)
+                logger.info("Reveal reply joined to post=%s by %s", post_id, how)
+                return self._spawn_posts[post_id]
+        # No link on the reply: replies come back in the order we clicked.
+        while self._reveals_awaiting_reply:
+            post_id = self._reveals_awaiting_reply.popleft()
+            if post_id in self._spawn_posts:
+                logger.info("Reveal reply joined to post=%s by click order", post_id)
+                return self._spawn_posts[post_id]
+        return None
