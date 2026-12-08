@@ -1,0 +1,51 @@
+name: teleport-scan
+title: Teleport and scan
+description: >
+  Teleports to a location, runs Enhancer with the Wild Scanner for a number of minutes,
+  and alerts on sightings that match the targets (holding the device until you resume).
+max_devices: null
+params:
+  - name: location
+    type: latlon
+    title: Location
+    required: true
+    description: "LAT,LON"
+  - name: minutes
+    type: float
+    title: Minutes to scan
+    default: 10
+  - name: targets
+    type: targets
+    title: Targets
+    default: ["shiny *", "hundo *"]
+  - name: scanner
+    type: string
+    title: Scanner traits
+    default: "shiny,hundo,legendary"
+
+steps:
+  - action: bridge.mode_stop
+  - action: scanner.set
+    with:
+      traits: "{{ params.scanner }}"
+  - action: location.teleport
+    with:
+      location: "{{ params.location }}"
+  - action: bridge.mode_start
+    with:
+      mode: enhancer
+  - action: wait
+    label: scanning
+    with:
+      seconds: "{{ params.minutes * 60 }}"
+
+watch:
+  - on: sighting
+    match: "{{ params.targets }}"
+    do:
+      - action: location.hold
+      - action: alert.find
+      - action: run.pause
+
+finally:
+  - action: bridge.mode_stop
