@@ -74,7 +74,8 @@ class LocationSpoofer:
         on_fix: Callable[[LatLon], None] | None = None,
     ) -> None:
         self.adb = adb
-        self.providers = tuple(providers)
+        self.configured_providers = tuple(providers)
+        self.providers = tuple(providers)  # the ones prepare() could enable
         self.interval_s = interval_s
         self.accuracy_m = accuracy_m
         self.on_fix = on_fix
@@ -97,11 +98,16 @@ class LocationSpoofer:
     # --- provider setup ---------------------------------------------------------
 
     async def prepare(self) -> None:
-        """Allow mock locations for the shell, then add and enable each test provider."""
+        """Allow mock locations for the shell, then add and enable each test provider.
+
+        Only the first provider (gps, verified on BlueStacks Air) is required; a secondary
+        one (network) that cannot be enabled is dropped with a warning instead.
+        """
         await self.adb.shell(
             "appops set com.android.shell android:mock_location allow", check=False
         )
-        for provider in self.providers:
+        usable: list[str] = []
+        for index, provider in enumerate(self.configured_providers):
             # Adding an existing test provider may fail; enabling it is what must succeed.
             await self.adb.shell(
                 f"cmd location providers add-test-provider {provider} "
@@ -113,17 +119,23 @@ class LocationSpoofer:
                     f"cmd location providers set-test-provider-enabled {provider} true"
                 )
             except AdbError as error:
-                raise SpoofError(f"cannot enable test provider {provider}: {error}") from error
+                if index == 0:
+                    raise SpoofError(f"cannot enable test provider {provider}: {error}") from error
+                logger.warning("spoofer %s: skipping %s: %s", self.adb.serial, provider, error)
+                continue
+            usable.append(provider)
+        self.providers = tuple(usable)
         self.prepared = True
 
     async def cleanup(self) -> None:
         """Stop sending fixes and hand location back to the real providers."""
         await self.stop()
-        for provider in self.providers:
+        for provider in self.configured_providers:
             with contextlib.suppress(AdbError):
                 await self.adb.shell(
                     f"cmd location providers remove-test-provider {provider}", check=False
                 )
+        self.providers = self.configured_providers
         self.prepared = False
 
     async def read_current(self) -> LatLon | None:

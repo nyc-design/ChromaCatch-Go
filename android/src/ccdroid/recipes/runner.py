@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,6 +21,8 @@ from pydantic import ValidationError
 
 from ccdroid.bridge.client import (
     CONNECTION_EVENT,
+    SCAN_EVENT,
+    SIGHTING_EVENT,
     BridgeEvent,
     EventStream,
     catch_result_from_event,
@@ -34,12 +38,19 @@ from ccdroid.toolbox.context import SessionContext
 from ccdroid.toolbox.registry import REGISTRY, ActionError
 
 FINALLY_STEP_TIMEOUT_S = 60.0
+# Encounter ids remembered per session to dedupe `scan` against `sighting`.
+MAX_REMEMBERED_ENCOUNTERS = 20_000
 TERMINAL_STATES = {RunState.FINISHED, RunState.STOPPED, RunState.FAILED}
 logger = logging.getLogger(__name__)
 
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+@dataclass
+class EncounterRecord:
+    published: bool = False  # a SIGHTING event already went out for this encounter
 
 
 class RunController:
@@ -133,6 +144,7 @@ class DeviceSession:
             hooks=self,
         )
         self._handlers: set[asyncio.Task[None]] = set()
+        self._encounters: OrderedDict[str, EncounterRecord] = OrderedDict()
         self._main_step = ""
 
     # --- SessionHooks --------------------------------------------------------------
@@ -246,13 +258,10 @@ class DeviceSession:
 
     async def _on_event(self, event: BridgeEvent) -> None:
         ctx = self.ctx
-        sighting: Sighting | None = None
-        if event.name == "sighting":
-            sighting = sighting_from_event(self.device_id, event, ctx.spoofer.current)
-            if sighting is not None:
-                ctx.bus.publish(PlatformEvent(kind=EventKind.SIGHTING, payload=sighting))
-                ctx.count("sightings")
-        elif event.name == "catch_result":
+        if event.name in (SIGHTING_EVENT, SCAN_EVENT):
+            await self._on_sighting(event)
+            return
+        if event.name == "catch_result":
             result = catch_result_from_event(self.device_id, event)
             if result is not None:
                 ctx.bus.publish(PlatformEvent(kind=EventKind.CATCH, payload=result))
@@ -261,11 +270,40 @@ class DeviceSession:
             ctx.log(f"bridge disconnected ({event.get('reason')}); reconnecting", "warning")
         for watch in self.recipe.watch:
             if watch.on == event.name:
-                await self._evaluate_watch(watch, event, sighting)
+                await self._evaluate_watch(watch, event, None)
+
+    async def _on_sighting(self, event: BridgeEvent) -> None:
+        """Handle `sighting` and `scan` (every checked Pokémon when reportAll is on).
+
+        One encounter can arrive as both, so rules run once per encounter id. The dashboard
+        gets every `sighting`, but a `scan` only when it matched a rule, to avoid a flood.
+        """
+        ctx = self.ctx
+        is_scan = event.name == SCAN_EVENT
+        if is_scan:
+            ctx.count("scanned")
+        sighting = sighting_from_event(self.device_id, event, ctx.spoofer.current)
+        if sighting is None:
+            return
+        record = self._encounters.get(sighting.encounter_id)
+        matched = False
+        if record is None:
+            record = self._encounters[sighting.encounter_id] = EncounterRecord()
+            if len(self._encounters) > MAX_REMEMBERED_ENCOUNTERS:
+                self._encounters.popitem(last=False)
+            for watch in self.recipe.watch:
+                # `on: sighting` watches see scans too; `on: scan` watches only scans.
+                if watch.on == SIGHTING_EVENT or watch.on == event.name:
+                    matched = await self._evaluate_watch(watch, event, sighting) or matched
+        if (not is_scan or matched) and not record.published:
+            record.published = True
+            ctx.bus.publish(PlatformEvent(kind=EventKind.SIGHTING, payload=sighting))
+            ctx.count("sightings")
 
     async def _evaluate_watch(
         self, watch: WatchSpec, event: BridgeEvent, sighting: Sighting | None
-    ) -> None:
+    ) -> bool:
+        """Run the watch's detection; on a match start its actions and return True."""
         spec = REGISTRY.detection(watch.detection_name)
         template_context = self._template_context(event, sighting)
         raw_params = render(watch.with_, template_context)
@@ -275,7 +313,7 @@ class DeviceSession:
         handler_ctx = self.ctx.for_event(event, sighting, {})
         matched = await spec.function(handler_ctx, params, event)
         if matched is None:
-            return
+            return False
         handler_ctx.match = matched
         task = asyncio.create_task(
             self._handle(watch, handler_ctx, self._template_context(event, sighting, matched)),
@@ -283,6 +321,7 @@ class DeviceSession:
         )
         self._handlers.add(task)
         task.add_done_callback(self._handlers.discard)
+        return True
 
     async def _handle(
         self, watch: WatchSpec, ctx: SessionContext, template_context: dict[str, Any]

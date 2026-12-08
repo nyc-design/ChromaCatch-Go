@@ -31,6 +31,10 @@ SOCKET_NAME = "silph.bridge"
 SOCKET_REMOTE = f"localabstract:{SOCKET_NAME}"
 # Synthetic event the client emits itself when the socket connects or drops.
 CONNECTION_EVENT = "connection"
+SIGHTING_EVENT = "sighting"
+SCAN_EVENT = "scan"
+# Live SilphMod setting that makes the bridge emit `scan` for every checked Pokémon.
+REPORT_ALL_SETTING = "enh.scanner.reportAll"
 logger = logging.getLogger(__name__)
 
 
@@ -523,7 +527,11 @@ def _int(value: Any, default: int = 0) -> int:
 def sighting_from_event(
     device_id: str, event: BridgeEvent, fallback_location: LatLon | None = None
 ) -> Sighting | None:
-    """models.Sighting from a `sighting` event, or None when it lacks the essentials."""
+    """models.Sighting from a `sighting` or `scan` event, or None when it lacks the essentials.
+
+    `scan` events (setting enh.scanner.reportAll) carry the same fields for every checked
+    Pokémon, not only filter matches; they get matched_filter=False. Despawn may be null.
+    """
     fields = event.fields
     species_id = _int(fields.get("species_id"), -1)
     if species_id < 0 or fields.get("encounter_id") is None:
@@ -564,6 +572,7 @@ def sighting_from_event(
             "location": location,
             "despawn_at": _epoch_ms(fields.get("despawn")),
             "seen_at": _epoch_ms(event.ts) or datetime.now(UTC),
+            "matched_filter": event.name != SCAN_EVENT,
         }
     )
 

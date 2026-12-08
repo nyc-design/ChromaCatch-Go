@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Any
 
-from jinja2 import StrictUndefined, Template
+from jinja2 import StrictUndefined, Template, Undefined
 from jinja2.nativetypes import NativeEnvironment
 
 ENVIRONMENT = NativeEnvironment(undefined=StrictUndefined)
@@ -25,7 +25,11 @@ def render(value: Any, context: dict[str, Any]) -> Any:
     if isinstance(value, str):
         if "{{" not in value and "{%" not in value:
             return value
-        return _compile(value).render(context)
+        result = _compile(value).render(context)
+        if isinstance(result, Undefined):
+            # A lone "{{ missing }}" comes back as the Undefined object; str() raises the error.
+            str(result)
+        return result
     if isinstance(value, dict):
         return {key: render(item, context) for key, item in value.items()}
     if isinstance(value, list):

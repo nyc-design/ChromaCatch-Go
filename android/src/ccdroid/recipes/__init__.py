@@ -2,12 +2,18 @@
 
 from ccdroid.recipes.model import RecipeSpec, StepSpec, WatchSpec
 from ccdroid.recipes.params import ParamError, validate_params
-from ccdroid.recipes.registry import RecipeError, RecipeRegistry, load_recipe_file
+from ccdroid.recipes.registry import (
+    RecipeError,
+    RecipeNotFound,
+    RecipeRegistry,
+    load_recipe_file,
+)
 from ccdroid.recipes.templating import render
 
 __all__ = [
     "ParamError",
     "RecipeError",
+    "RecipeNotFound",
     "RecipeRegistry",
     "RecipeSpec",
     "StepSpec",

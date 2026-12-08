@@ -26,6 +26,13 @@ params:
     title: Scanner traits
     default: "shiny,hundo,legendary"
     description: "Wild Scanner filters: shiny, hundo, nundo, legendary, xxl, xxs."
+  - name: report_all
+    type: bool
+    title: Check every scanned Pokémon
+    default: false
+    description: >
+      Turns on enh.scanner.reportAll, so targets are checked against every Pokémon the
+      scanner sees (e.g. 'any Galarian Zapdos'), not only those passing its trait filters.
   - name: laps
     type: int
     title: Laps (0 = until stopped)
@@ -38,6 +45,7 @@ steps:
     with:
       traits: "{{ params.scanner }}"
       enabled: true
+      report_all: "{{ params.report_all }}"
   - action: location.teleport
     label: jump to the route
     with:

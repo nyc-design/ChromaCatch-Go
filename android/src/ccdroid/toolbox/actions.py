@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from typing import Any, Literal
 
 from pydantic import Field, field_validator
 
-from ccdroid.bridge.client import BridgeError, BridgeMode, EventStream
+from ccdroid.bridge.client import REPORT_ALL_SETTING, BridgeError, BridgeMode, EventStream
 from ccdroid.location.geo import parse_latlon
 from ccdroid.models import Find, LatLon
 from ccdroid.toolbox.context import SessionContext
@@ -40,60 +41,89 @@ async def game_stop(ctx: SessionContext, params: NoParams) -> None:
 # --- bridge -------------------------------------------------------------------------
 
 
+ACTIVE_PHASE = "active"
+
+
 class ModeStartParams(ToolParams):
     mode: str | int = "enhancer"
-    wait_ready: bool = True  # wait for the engine to connect (cold starts can take ~60 s)
-    timeout_s: float = Field(240.0, gt=0)
+    wait_ready: bool = True  # wait for the status phase "Active" (a good start takes ~35 s)
+    timeout_s: float = Field(180.0, gt=0)  # per attempt
+    retries: int = Field(2, ge=0, le=5)  # extra attempts after a failed start
+    # A game left running by an earlier session made the native start fail on BlueStacks
+    # (native_initialization_rejected); a force-stopped game started cleanly.
+    force_stop_game: bool = True
     restart: bool = False  # restart when the same mode already runs
 
 
-async def wait_mode_ready(events: EventStream, timeout_s: float) -> None:
-    """Return on the first engine snapshot or a `status` with startup.state=connected."""
+class ModeStartFailed(ActionError):
+    pass
+
+
+def start_failure_reason(fields: dict[str, Any]) -> str:
+    startup = fields.get("startup") or {}
+    failure = startup.get("last_failure") or {}
+    return str(fields.get("reason") or failure.get("error") or "unknown reason")
+
+
+async def wait_mode_active(events: EventStream, timeout_s: float) -> None:
+    """Return once a `status` event reports phase "Active"; raise ModeStartFailed when the
+    session finishes (or its startup fails) first, or on timeout."""
 
     async def watch() -> None:
         async for event in events:
-            if event.name == "snapshot":
-                return
             if event.name != "status":
                 continue
             startup = event.get("startup") or {}
-            if startup.get("state") == "connected":
+            if event.get("finished") or startup.get("state") == "failed":
+                raise ModeStartFailed(start_failure_reason(event.fields))
+            if str(event.get("phase") or "").strip().lower().startswith(ACTIVE_PHASE):
                 return
-            if startup.get("state") == "failed" or event.get("finished"):
-                failure = startup.get("last_failure") or {}
-                reason = event.get("reason") or failure.get("error") or "unknown reason"
-                raise ActionError(f"mode failed to start: {reason}")
 
     try:
         await asyncio.wait_for(watch(), timeout_s)
     except TimeoutError:
-        raise ActionError(f"mode did not connect within {timeout_s:.0f} s") from None
+        raise ModeStartFailed(f"not Active within {timeout_s:.0f} s") from None
 
 
 @action("bridge.mode_start", ModeStartParams)
 async def bridge_mode_start(ctx: SessionContext, params: ModeStartParams) -> None:
     """Start a SilphMod mode: 1 Farmer, 2 Kecleon, 3 Rocket, 5 Enhancer, 6 AutoRaid, 7 AutoHunting.
 
-    Waits for the engine to connect unless wait_ready is false.
+    Force-stops the game before every attempt, waits for the phase "Active", and retries a
+    failed start `retries` more times before failing the device session.
     """
     mode = BridgeMode.parse(params.mode)
+    name = mode.name.lower()
     await ctx.runtime.connect_bridge()
-    with ctx.bridge.event_stream() as events:
-        try:
+    status = await ctx.bridge.status()
+    if status.running:
+        if status.mode == int(mode) and not params.restart:
+            ctx.log(f"{name} already running")
+            return
+        await ctx.bridge.mode_stop(wait=True)
+    attempts = 1 + params.retries
+    last_error: ModeStartFailed | None = None
+    for attempt in range(1, attempts + 1):
+        if params.force_stop_game:
+            await ctx.adb.stop_app(ctx.settings.game_package)
+        # Listen before starting so the first status events are not missed.
+        with ctx.bridge.event_stream() as events:
             result = await ctx.bridge.mode_start(mode)
-        except BridgeError as error:
-            if error.code != "already_running":
-                raise
-            status = await ctx.bridge.status()
-            if status.mode == int(mode) and not params.restart:
-                ctx.log(f"{mode.name.lower()} already running")
+            ctx.log(f"starting {name} (attempt {attempt}/{attempts}, {result.get('route', '?')})")
+            if not params.wait_ready:
                 return
-            await ctx.bridge.mode_stop(wait=True)
-            result = await ctx.bridge.mode_start(mode)
-        ctx.log(f"started {mode.name.lower()} (route {result.get('route', '?')})")
-        if params.wait_ready:
-            await wait_mode_ready(events, params.timeout_s)
-            ctx.log(f"{mode.name.lower()} connected")
+            try:
+                await wait_mode_active(events, params.timeout_s)
+            except ModeStartFailed as error:
+                last_error = error
+                ctx.log(f"{name} start attempt {attempt} failed: {error}", "warning")
+                ctx.count("mode_start_failures")
+                with contextlib.suppress(BridgeError):
+                    await ctx.bridge.mode_stop(wait=True)
+                continue
+        ctx.log(f"{name} active")
+        return
+    raise ActionError(f"{name} failed to start after {attempts} attempts: {last_error}")
 
 
 class ModeStopParams(ToolParams):
@@ -128,18 +158,24 @@ class ScannerSetParams(ToolParams):
     enabled: bool = True
     shiny_map: bool | None = None
     restart: bool = False  # restart Enhancer so a running scanner picks the change up
+    # Live setting enh.scanner.reportAll: the bridge then emits `scan` for every checked
+    # Pokémon, so target rules see more than the scanner's own trait filters. None = unchanged.
+    report_all: bool | None = None
 
 
 @action("scanner.set", ScannerSetParams)
 async def scanner_set(ctx: SessionContext, params: ScannerSetParams) -> None:
-    """Configure the Wild Scanner filters by trait names."""
+    """Configure the Wild Scanner filters by trait names (and optionally report every scan)."""
     await ctx.runtime.connect_bridge()
     result = await ctx.bridge.scanner_set(
         params.traits, params.enabled, params.shiny_map, params.restart
     )
     if result.get("restart_required"):
         ctx.log("scanner saved; Enhancer must restart to apply it", "warning")
-    ctx.log(f"scanner {'on' if params.enabled else 'off'}: {params.traits}")
+    if params.report_all is not None:
+        await ctx.bridge.settings_set({REPORT_ALL_SETTING: params.report_all})
+    report = "" if params.report_all is None else f", report all {params.report_all}"
+    ctx.log(f"scanner {'on' if params.enabled else 'off'}: {params.traits}{report}")
 
 
 class AccountSwitchParams(ToolParams):

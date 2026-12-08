@@ -7,6 +7,7 @@ from ccdroid.config import Settings
 from ccdroid.device.manager import AdbFactory, BridgeFactory, DeviceManager
 from ccdroid.device.setup import BridgeConnector
 from ccdroid.device.setup.base import temporary_bridge
+from ccdroid.location.routes import RouteStore
 from ccdroid.recipes.registry import RecipeRegistry
 from ccdroid.runs import RunManager
 
@@ -33,6 +34,10 @@ class CorePlatform:
         self.devices.load()
         if health_loop:
             self.devices.start_health_loop()
+
+    def routes(self) -> list[str]:
+        """Names of the saved routes (GPX files in settings.routes_dir)."""
+        return RouteStore(self.settings.routes_dir).names()
 
     async def close(self, remove_test_providers: bool = True) -> None:
         """Stop runs, then close bridge forwards and (by default) remove the test location

@@ -59,7 +59,9 @@ class WatchSpec(BaseModel):
         if self.detect:
             return self.detect
         REGISTRY.detection("event")  # loads the built-ins
-        return self.on if self.on in REGISTRY.detections else "event"
+        # A `scan` carries the same fields as a `sighting`, so it uses the same rules.
+        name = "sighting" if self.on == "scan" else self.on
+        return name if name in REGISTRY.detections else "event"
 
 
 class RecipeSpec(BaseModel):

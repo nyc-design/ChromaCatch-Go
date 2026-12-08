@@ -60,6 +60,12 @@ def _run(coroutine: Coroutine[Any, Any, ResultT]) -> ResultT:
         return asyncio.run(coroutine)
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
+    except (LookupError, ValueError) as error:
+        # Unknown ids are KeyErrors and rejected requests ValueErrors; print the message only.
+        # str(KeyError("x")) is "'x'", so use the message itself.
+        message = error.args[0] if isinstance(error, KeyError) and error.args else error
+        typer.echo(f"error: {message}", err=True)
+        raise typer.Exit(2) from None
 
 
 def _print_device(device: Any) -> None:
@@ -77,19 +83,26 @@ def serve(
     config: ConfigOption = None,
     host: Annotated[str | None, typer.Option(help="bind address")] = None,
     port: Annotated[int | None, typer.Option(help="port")] = None,
+    fake: Annotated[
+        bool, typer.Option("--fake", help="serve simulated devices and runs (no adb needed)")
+    ] = False,
+    log_level: Annotated[str, typer.Option(help="uvicorn log level")] = "info",
 ) -> None:
     """Run the API and dashboard (the server's lifespan starts and closes the platform)."""
-    import uvicorn
-
     settings = _settings(config)
+    if host is not None:
+        settings.host = host
+    if port is not None:
+        settings.port = port
     # Imported lazily so the core (devices, run) works without the server package.
     try:
-        from ccdroid.server.app import create_app  # pyright: ignore[reportMissingImports]
+        from ccdroid.server.app import serve as serve_app  # pyright: ignore[reportMissingImports]
+        from ccdroid.server.fake import FakePlatform  # pyright: ignore[reportMissingImports]
     except ImportError as error:
         typer.echo(f"the server package is not available: {error}", err=True)
         raise typer.Exit(1) from error
-    web_app = create_app(CorePlatform(settings), settings)
-    uvicorn.run(web_app, host=host or settings.host, port=port or settings.port)
+    platform = FakePlatform(simulate=True) if fake else CorePlatform(settings)
+    serve_app(platform, settings, log_level=log_level)
 
 
 # --- devices -------------------------------------------------------------------------

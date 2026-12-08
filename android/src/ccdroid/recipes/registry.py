@@ -18,6 +18,10 @@ class RecipeError(ValueError):
     pass
 
 
+class RecipeNotFound(KeyError):
+    pass
+
+
 def load_recipe_file(path: Path) -> RecipeSpec:
     try:
         raw = yaml.safe_load(path.read_text())
@@ -58,7 +62,7 @@ class RecipeRegistry:
         try:
             return self._recipes[name]
         except KeyError:
-            raise RecipeError(f"unknown recipe {name!r}") from None
+            raise RecipeNotFound(f"unknown recipe {name!r}") from None
 
     def get(self, name: str) -> RecipeInfo:
         return self.spec(name).info()

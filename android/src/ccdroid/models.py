@@ -95,6 +95,9 @@ class Sighting(BaseModel):
     location: LatLon
     despawn_at: datetime | None = None
     seen_at: datetime = Field(default_factory=utc_now)
+    # False for a bridge `scan` event (enh.scanner.reportAll: every checked Pokémon), True for
+    # a `sighting` that passed the Wild Scanner's own filters.
+    matched_filter: bool = True
 
     model_config = {"populate_by_name": True}
 
