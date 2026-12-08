@@ -25,6 +25,21 @@ class Settings(BaseModel):
     ntfy: NtfySettings = Field(default_factory=NtfySettings)
     # Base URL the ntfy notification links back to, e.g. "http://macbook.tailnet:8790".
     public_url: str = ""
+    # --- core (devices, bridge, location) ---
+    game_package: str = "com.nianticlabs.pokemongo"
+    bridge_package: str = "dev.chromacatch.silphbridge"
+    # APK used by the "bridge app installed" fix; empty falls back to the latest GitHub release.
+    bridge_apk: Path | None = None
+    bridge_release_repo: str = "nyc-design/SilphMod-Bridge"
+    # Seconds between re-sent location fixes; the game treats a quiet provider as a GPS dropout.
+    fix_interval_s: float = 1.0
+    location_providers: list[str] = Field(default_factory=lambda: ["gps", "network"])
+    health_interval_s: float = 60.0
+    osrm_url: str = "https://routing.openstreetmap.de/routed-foot/route/v1/foot/"
+
+    @property
+    def routes_dir(self) -> Path:
+        return self.data_dir / "routes"
 
 
 def load_settings(path: Path | None = None) -> Settings:
@@ -36,5 +51,9 @@ def load_settings(path: Path | None = None) -> Settings:
         settings.ntfy.topic = topic
     if adb := os.environ.get("CCDROID_ADB"):
         settings.adb_path = adb
+    if bridge_apk := os.environ.get("CCDROID_BRIDGE_APK"):
+        settings.bridge_apk = Path(bridge_apk)
+    if data_dir := os.environ.get("CCDROID_DATA_DIR"):
+        settings.data_dir = Path(data_dir)
     settings.data_dir = settings.data_dir.expanduser()
     return settings

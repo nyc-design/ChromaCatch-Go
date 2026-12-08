@@ -1,0 +1,63 @@
+name: patrol
+title: Patrol a loop with the Wild Scanner
+description: >
+  Walks a looping route at incense pace with Enhancer and the Wild Scanner on. When a
+  sighting matches the targets, the device holds its position, a find alert goes out,
+  and the run pauses until you resume it; then the walk carries on from the same spot.
+max_devices: null
+params:
+  - name: route
+    type: route
+    title: Route
+    required: true
+    description: "Saved route name, a .gpx path, or ring:LAT,LON[,RADIUS_M[,SIDES]]"
+  - name: speed_kmh
+    type: float
+    title: Speed (km/h)
+    default: 13
+    description: Incense spawns need ~200 m a minute; above ~15 km/h they slow down.
+  - name: targets
+    type: targets
+    title: Targets
+    default: ["shiny *", "hundo *"]
+    description: "One rule per line, e.g. 'shiny Latias', 'hundo Mewtwo', 'xxl Wailord'."
+  - name: scanner
+    type: string
+    title: Scanner traits
+    default: "shiny,hundo,legendary"
+    description: "Wild Scanner filters: shiny, hundo, nundo, legendary, xxl, xxs."
+  - name: laps
+    type: int
+    title: Laps (0 = until stopped)
+    default: 0
+
+steps:
+  # The scanner filters only reach Enhancer at its start, so set them while idle.
+  - action: bridge.mode_stop
+  - action: scanner.set
+    with:
+      traits: "{{ params.scanner }}"
+      enabled: true
+  - action: location.teleport
+    label: jump to the route
+    with:
+      route: "{{ params.route }}"
+  - action: bridge.mode_start
+    with:
+      mode: enhancer
+  - action: location.walk_route
+    with:
+      route: "{{ params.route }}"
+      speed_kmh: "{{ params.speed_kmh }}"
+      laps: "{{ params.laps }}"
+
+watch:
+  - on: sighting
+    match: "{{ params.targets }}"
+    do:
+      - action: location.hold
+      - action: alert.find
+      - action: run.pause
+
+finally:
+  - action: bridge.mode_stop
