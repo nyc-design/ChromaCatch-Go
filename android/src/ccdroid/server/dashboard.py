@@ -8,8 +8,10 @@ ui.timer, so no browser tab holds its own bus subscription.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
@@ -69,13 +71,14 @@ DEVICE_KIND_LABELS = {
 }
 # How often each browser tab checks LiveState for changes.
 SYNC_SECONDS = 1.0
+HISTORY_RELOAD_SECONDS = 5.0
 
 
 # --- pure helpers (unit-tested without a browser) -------------------------------
 
 
 def parse_latlon(text: str) -> LatLon:
-    """"40.7589, -73.9851" -> LatLon; raises ValueError on anything else."""
+    """ "40.7589, -73.9851" -> LatLon; raises ValueError on anything else."""
     parts = [part.strip() for part in text.replace(" ", ",").split(",") if part.strip()]
     if len(parts) != 2:
         raise ValueError("enter a location as lat,lon")
@@ -223,9 +226,11 @@ def mount_dashboard(
 def build_login(api_token: str) -> None:
     with ui.card().classes("absolute-center w-80 max-w-full"):
         ui.label("ccdroid").classes("text-h6")
-        token_input = ui.input("API token", password=True, password_toggle_button=True).classes(
-            "w-full"
-        ).mark("token-input")
+        token_input = (
+            ui.input("API token", password=True, password_toggle_button=True)
+            .classes("w-full")
+            .mark("token-input")
+        )
 
         def sign_in() -> None:
             if token_matches(token_input.value or "", api_token):
@@ -258,6 +263,8 @@ class DashboardPage:
         self.dialog_device_id = ""
         self.history_finds: list[Find] = []
         self.history_sightings: list[Sighting] = []
+        self.seen_history_version = (-1, -1)
+        self.history_loaded_at = 0.0
 
     def build(self) -> None:
         # Bottom padding keeps the last card clear of the fixed tab bar; log lines wrap on phones.
@@ -276,14 +283,18 @@ class DashboardPage:
         self.build_dialogs()
 
         with ui.footer().classes("p-0 bg-grey-10"):
-            with ui.tabs().classes("w-full").props("dense active-color=amber") as tabs:
+            with (
+                ui.tabs(on_change=self.on_tab_change)
+                .classes("w-full")
+                .props("dense active-color=amber") as tabs
+            ):
                 ui.tab("devices", label="Devices", icon="devices")
                 ui.tab("launch", label="Launch", icon="rocket_launch")
                 ui.tab("runs", label="Runs", icon="play_circle")
                 ui.tab("history", label="History", icon="history")
         self.tabs = tabs
 
-        with ui.tab_panels(tabs, value="devices", on_change=self.on_tab_change).classes(
+        with ui.tab_panels(tabs, value="devices").classes(
             "w-full max-w-3xl mx-auto bg-transparent"
         ):
             with ui.tab_panel("devices"):
@@ -311,6 +322,10 @@ class DashboardPage:
             logger.exception("%s failed", description)
             toast(f"{description} failed: {error}", type="negative")
             return False
+        # Yield once so LiveState applies the events the call just published, then show them
+        # now instead of on the next timer tick.
+        await asyncio.sleep(0)
+        self.sync_now()
         return True
 
     def sign_out(self) -> None:
@@ -344,9 +359,15 @@ class DashboardPage:
         )
 
     async def sync(self) -> None:
-        finds_changed = self.state.finds_version != self.seen_finds_version
         self.sync_now()
-        if finds_changed and self.tabs.value == "history":
+        # History comes from SQLite, so reload it only while it is shown, and at most every
+        # HISTORY_RELOAD_SECONDS even when sightings arrive every second.
+        history_version = (self.state.finds_version, self.state.sightings_version)
+        if (
+            self.tabs.value == "history"
+            and history_version != self.seen_history_version
+            and time.monotonic() - self.history_loaded_at >= HISTORY_RELOAD_SECONDS
+        ):
             await self.load_history()
 
     # --- dialogs ---------------------------------------------------------------------
@@ -356,9 +377,11 @@ class DashboardPage:
         with ui.dialog() as self.add_dialog, ui.card().classes("w-96 max-w-full"):
             ui.label("Add device").classes("text-h6")
             self.add_id = ui.input("ID", placeholder="bs2").classes("w-full").mark("add-id")
-            self.add_serial = ui.input(
-                "adb serial", placeholder="127.0.0.1:5565 or phone-ip:5555"
-            ).classes("w-full").mark("add-serial")
+            self.add_serial = (
+                ui.input("adb serial", placeholder="127.0.0.1:5565 or phone-ip:5555")
+                .classes("w-full")
+                .mark("add-serial")
+            )
             self.add_kind = ui.select(
                 {kind.value: label for kind, label in DEVICE_KIND_LABELS.items()},
                 label="Kind",
@@ -371,9 +394,11 @@ class DashboardPage:
 
         with ui.dialog() as self.teleport_dialog, ui.card().classes("w-96 max-w-full"):
             self.teleport_title = ui.label().classes("text-h6")
-            self.teleport_input = ui.input(
-                "Location", placeholder="40.758896,-73.985130"
-            ).classes("w-full").mark("teleport-input")
+            self.teleport_input = (
+                ui.input("Location", placeholder="40.758896,-73.985130")
+                .classes("w-full")
+                .mark("teleport-input")
+            )
             with ui.row().classes("w-full justify-end"):
                 ui.button("Cancel", on_click=self.teleport_dialog.close).props("flat")
                 ui.button("Teleport", on_click=self.teleport).mark("teleport-submit")
@@ -415,8 +440,9 @@ class DashboardPage:
                         "text-xs text-grey-5 ellipsis"
                     )
                 ui.space()
-                ui.chip(device.state.value.replace("_", " "),
-                        color=DEVICE_STATE_COLORS[device.state]).props("dense square")
+                ui.chip(
+                    device.state.value.replace("_", " "), color=DEVICE_STATE_COLORS[device.state]
+                ).props("dense square")
             facts = [DEVICE_KIND_LABELS.get(device.kind, device.kind.value)]
             if device.android_version:
                 facts.append(f"Android {device.android_version}")
@@ -430,30 +456,43 @@ class DashboardPage:
             if device.location:
                 with ui.row().classes("items-center gap-1"):
                     ui.icon("place", size="xs").classes("text-grey-5")
-                    ui.link(str(device.location), google_maps_url(device.location),
-                            new_tab=True).classes("text-sm")
+                    ui.link(
+                        str(device.location), google_maps_url(device.location), new_tab=True
+                    ).classes("text-sm")
             if device.run_id:
                 ui.label(f"Run {device.run_id}").classes("text-sm text-primary")
             if device.checks:
                 passed = sum(check.ok for check in device.checks)
-                with ui.expansion(
-                    f"Setup checks {passed}/{len(device.checks)}",
-                    icon="checklist",
-                    value=passed < len(device.checks),
-                ).classes("w-full").props("dense"):
+                with (
+                    ui.expansion(
+                        f"Setup checks {passed}/{len(device.checks)}",
+                        icon="checklist",
+                        value=passed < len(device.checks),
+                    )
+                    .classes("w-full")
+                    .props("dense")
+                ):
                     for check in device.checks:
-                        self.check_row(device, check.id, check.title, check.ok, check.detail,
-                                       check.fixable)
+                        self.check_row(
+                            device, check.id, check.title, check.ok, check.detail, check.fixable
+                        )
             with ui.row().classes("w-full justify-end gap-0"):
-                ui.button("Refresh", icon="refresh",
-                          on_click=partial(self.refresh_device, device.id)).props("flat dense")
-                ui.button("Teleport", icon="near_me",
-                          on_click=partial(self.open_teleport, device.id)).props("flat dense")
-                ui.button("Remove", icon="delete", color="negative",
-                          on_click=partial(self.open_remove, device.id)).props("flat dense")
+                ui.button(
+                    "Refresh", icon="refresh", on_click=partial(self.refresh_device, device.id)
+                ).props("flat dense")
+                ui.button(
+                    "Teleport", icon="near_me", on_click=partial(self.open_teleport, device.id)
+                ).props("flat dense")
+                ui.button(
+                    "Remove",
+                    icon="delete",
+                    color="negative",
+                    on_click=partial(self.open_remove, device.id),
+                ).props("flat dense")
 
-    def check_row(self, device: Device, check_id: str, title: str, ok: bool, detail: str,
-                  fixable: bool) -> None:
+    def check_row(
+        self, device: Device, check_id: str, title: str, ok: bool, detail: str, fixable: bool
+    ) -> None:
         with ui.row().classes("w-full items-center no-wrap gap-2"):
             ui.icon("check_circle" if ok else "error", color="positive" if ok else "warning")
             with ui.column().classes("gap-0 min-w-0"):
@@ -477,7 +516,9 @@ class DashboardPage:
             added = await self.act(
                 f"Adding {device_id}",
                 self.platform.devices.add(
-                    device_id, serial, DeviceKind(self.add_kind.value),
+                    device_id,
+                    serial,
+                    DeviceKind(self.add_kind.value),
                     (self.add_label.value or "").strip(),
                 ),
             )
@@ -513,8 +554,9 @@ class DashboardPage:
             toast(str(error), type="warning")
             return
         device_id = self.dialog_device_id
-        if await self.act(f"Teleporting {device_id}",
-                          self.platform.devices.teleport(device_id, location)):
+        if await self.act(
+            f"Teleporting {device_id}", self.platform.devices.teleport(device_id, location)
+        ):
             self.teleport_dialog.close()
             toast(f"{device_id} → {location}", type="positive")
 
@@ -540,19 +582,28 @@ class DashboardPage:
                 "Reload recipes"
             )
         recipes = self.platform.recipes.list()
-        self.recipe_select = ui.select(
-            {recipe.name: recipe.title for recipe in recipes},
-            label="Recipe",
-            on_change=self.on_recipe_change,
-        ).classes("w-full").mark("recipe-select")
+        self.recipe_select = (
+            ui.select(
+                {recipe.name: recipe.title for recipe in recipes},
+                label="Recipe",
+                on_change=self.on_recipe_change,
+            )
+            .classes("w-full")
+            .mark("recipe-select")
+        )
         self.launch_form()
-        self.device_select = ui.select(
-            {}, label="Devices (ready only)", multiple=True
-        ).classes("w-full").props("use-chips").mark("device-select")
+        self.device_select = (
+            ui.select({}, label="Devices (ready only)", multiple=True)
+            .classes("w-full")
+            .props("use-chips")
+            .mark("device-select")
+        )
         self.device_hint = ui.label().classes("text-xs text-grey-5")
-        self.start_button = ui.button("Start", icon="play_arrow", on_click=self.start_run).classes(
-            "w-full mt-2"
-        ).mark("start-run")
+        self.start_button = (
+            ui.button("Start", icon="play_arrow", on_click=self.start_run)
+            .classes("w-full mt-2")
+            .mark("start-run")
+        )
         if recipes:
             self.recipe_select.value = recipes[0].name
 
@@ -643,8 +694,7 @@ class DashboardPage:
             toast("Pick at least one ready device", type="warning")
             return
         if recipe.max_devices is not None and len(device_ids) > recipe.max_devices:
-            toast(f"{recipe.title} runs on at most {recipe.max_devices} device(s)",
-                      type="warning")
+            toast(f"{recipe.title} runs on at most {recipe.max_devices} device(s)", type="warning")
             return
         try:
             params = collect_params(
@@ -713,12 +763,14 @@ class DashboardPage:
             if active:
                 with ui.row().classes("w-full justify-end gap-1"):
                     if any(state == RunState.PAUSED for state in run.device_states.values()):
-                        ui.button("Resume all", icon="play_arrow",
-                                  on_click=partial(self.resume, run.id, None)
-                                  ).props("dense").mark(f"resume-{run.id}")
-                    ui.button("Stop", icon="stop", color="negative",
-                              on_click=partial(self.stop, run.id)
-                              ).props("dense outline").mark(f"stop-{run.id}")
+                        ui.button(
+                            "Resume all",
+                            icon="play_arrow",
+                            on_click=partial(self.resume, run.id, None),
+                        ).props("dense").mark(f"resume-{run.id}")
+                    ui.button(
+                        "Stop", icon="stop", color="negative", on_click=partial(self.stop, run.id)
+                    ).props("dense outline").mark(f"stop-{run.id}")
 
     def run_device_row(self, run: Run, device_id: str, *, active: bool) -> None:
         device_state = run.device_states.get(device_id, run.state)
@@ -730,8 +782,9 @@ class DashboardPage:
                     "text-sm ellipsis"
                 )
                 if counters:
-                    ui.label(" · ".join(f"{name} {count}" for name, count in counters.items())
-                             ).classes("text-xs text-grey-5")
+                    ui.label(
+                        " · ".join(f"{name} {count}" for name, count in counters.items())
+                    ).classes("text-xs text-grey-5")
             ui.space()
             ui.chip(device_state.value, color=RUN_STATE_COLORS[device_state]).props("dense square")
             if active and device_state == RunState.PAUSED:
@@ -742,8 +795,10 @@ class DashboardPage:
     def find_row(self, find: Find) -> None:
         sighting = find.sighting
         with ui.row().classes("w-full items-center no-wrap gap-2"):
-            ui.icon("auto_awesome" if sighting.shiny else "catching_pokemon",
-                    color="amber" if sighting.shiny else "grey-5")
+            ui.icon(
+                "auto_awesome" if sighting.shiny else "catching_pokemon",
+                color="amber" if sighting.shiny else "grey-5",
+            )
             with ui.column().classes("gap-0 min-w-0"):
                 held = " · held" if find_is_held(find, self.state.runs.get(find.run_id)) else ""
                 ui.label(f"{sighting_label(sighting)} · {sighting.iv}%{held}").classes(
@@ -791,8 +846,11 @@ class DashboardPage:
         with ui.column().classes("w-full gap-0"):
             for sighting in self.history_sightings:
                 with ui.row().classes("w-full items-center no-wrap gap-2 py-1"):
-                    ui.icon("auto_awesome" if sighting.shiny else "circle", size="xs",
-                            color="amber" if sighting.shiny else "grey-7")
+                    ui.icon(
+                        "auto_awesome" if sighting.shiny else "circle",
+                        size="xs",
+                        color="amber" if sighting.shiny else "grey-7",
+                    )
                     ui.label(f"{sighting_label(sighting)} · {iv_summary(sighting)}").classes(
                         "text-sm ellipsis"
                     )
@@ -802,6 +860,8 @@ class DashboardPage:
                     )
 
     async def load_history(self) -> None:
+        self.seen_history_version = (self.state.finds_version, self.state.sightings_version)
+        self.history_loaded_at = time.monotonic()
         try:
             self.history_finds = await self.store.finds(30)
             self.history_sightings = await self.store.sightings(40)

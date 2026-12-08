@@ -19,8 +19,11 @@ from ccdroid.server.fake import FakePlatform
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ccdroid.server", description=__doc__)
     parser.add_argument("--fake", action="store_true", help="use the in-memory FakePlatform")
-    parser.add_argument("--no-simulate", action="store_true",
-                        help="with --fake: do not animate runs, sightings and finds")
+    parser.add_argument(
+        "--no-simulate",
+        action="store_true",
+        help="with --fake: do not animate runs, sightings and finds",
+    )
     parser.add_argument("--config", type=Path, help="settings TOML (default: ./ccdroid.toml)")
     parser.add_argument("--host", help="override settings.host")
     parser.add_argument("--port", type=int, help="override settings.port")
@@ -28,8 +31,10 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
 
     if not arguments.fake:
-        print("Only --fake is served from here; use `ccdroid serve` for real devices.",
-              file=sys.stderr)
+        print(
+            "Only --fake is served from here; use `ccdroid serve` for real devices.",
+            file=sys.stderr,
+        )
         return 2
     settings = load_settings(arguments.config)
     if arguments.host:

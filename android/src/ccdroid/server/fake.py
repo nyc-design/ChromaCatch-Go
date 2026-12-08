@@ -35,8 +35,7 @@ from ccdroid.models import (
     Sighting,
     utc_now,
 )
-
-ACTIVE_RUN_STATES = {RunState.STARTING, RunState.RUNNING, RunState.PAUSED}
+from ccdroid.server.live import ACTIVE_RUN_STATES
 
 FAKE_RECIPES = [
     RecipeInfo(
@@ -384,8 +383,14 @@ class FakePlatform:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._simulation
 
-    def log(self, message: str, *, level: str = "info", device_id: str | None = None,
-            run_id: str | None = None) -> None:
+    def log(
+        self,
+        message: str,
+        *,
+        level: str = "info",
+        device_id: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
         line = LogLine.model_validate(
             {"level": level, "message": message, "device_id": device_id, "run_id": run_id}
         )
@@ -460,14 +465,24 @@ class FakePlatform:
                         self.emit_sighting(
                             device_id, location=location, run_id=run.id, rule="shiny Latias"
                         )
-                        self.log(f"held on shiny Latias at {location}", device_id=device_id,
-                                 run_id=run.id, level="warning")
+                        self.log(
+                            f"held on shiny Latias at {location}",
+                            device_id=device_id,
+                            run_id=run.id,
+                            level="warning",
+                        )
                     else:
                         ivs = (
                             self._random.randint(0, 15),
                             self._random.randint(0, 15),
                             self._random.randint(0, 15),
                         )
-                        self.emit_sighting(device_id, name=name, species_id=species_id,
-                                           shiny=False, ivs=ivs, location=location)
+                        self.emit_sighting(
+                            device_id,
+                            name=name,
+                            species_id=species_id,
+                            shiny=False,
+                            ivs=ivs,
+                            location=location,
+                        )
                         self.log(f"saw {name} at {location}", device_id=device_id, run_id=run.id)

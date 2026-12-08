@@ -72,7 +72,7 @@ def build_token_dependency(api_token: str):
 
 
 def parse_event_kinds(kinds: str) -> set[EventKind] | None:
-    """"find,run" -> {FIND, RUN}; empty means every kind."""
+    """ "find,run" -> {FIND, RUN}; empty means every kind."""
     names = [name.strip() for name in kinds.split(",") if name.strip()]
     return {EventKind(name) for name in names} if names else None
 
@@ -266,8 +266,9 @@ def create_app(platform: Platform, settings: Settings, *, dashboard: bool = True
         # Imported here so API-only apps (and their tests) never load NiceGUI.
         from ccdroid.server.dashboard import mount_dashboard
 
-        mount_dashboard(app, platform=platform, store=store, live_state=live_state,
-                        settings=settings)
+        mount_dashboard(
+            app, platform=platform, store=store, live_state=live_state, settings=settings
+        )
     return app
 
 
