@@ -25,6 +25,12 @@ class Settings(BaseModel):
     ntfy: NtfySettings = Field(default_factory=NtfySettings)
     # Base URL the ntfy notification links back to, e.g. "http://macbook.tailnet:8790".
     public_url: str = ""
+    # When set, /api and the dashboard require it. Empty by default because Tailscale already
+    # limits who can reach the port.
+    api_token: str = ""
+    # The history store keeps at most this many log lines and sightings (oldest are pruned).
+    store_max_log_lines: int = 5000
+    store_max_sightings: int = 50000
     # --- core (devices, bridge, location) ---
     game_package: str = "com.nianticlabs.pokemongo"
     bridge_package: str = "dev.chromacatch.silphbridge"
