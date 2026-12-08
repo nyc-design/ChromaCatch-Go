@@ -92,6 +92,26 @@ async def test_reconnects_and_fails_pending_calls(bridge_server: FakeBridgeServe
         await client.close()
 
 
+async def test_stream_ends_on_disconnect_only_when_asked(bridge_server: FakeBridgeServer) -> None:
+    client = make_client(bridge_server)
+    try:
+        await client.wait_connected(2)
+        with (
+            client.event_stream(end_on_disconnect=True) as ending,
+            client.event_stream() as lasting,
+        ):
+            await bridge_server.drop_clients()
+            with pytest.raises(BridgeDisconnected):
+                await asyncio.wait_for(ending.__anext__(), 2)
+            # The default stream carries on: it reports the drop and the reconnect.
+            dropped = await asyncio.wait_for(lasting.__anext__(), 2)
+            assert dropped.name == CONNECTION_EVENT and dropped.get("connected") is False
+            restored = await asyncio.wait_for(lasting.__anext__(), 2)
+            assert restored.get("connected") is True
+    finally:
+        await client.close()
+
+
 async def test_adb_forward_endpoint_forwards_to_the_abstract_socket() -> None:
     adb = FakeAdb()
     endpoint = AdbForwardEndpoint(adb, local_port=47811)

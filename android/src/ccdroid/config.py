@@ -41,6 +41,12 @@ class Settings(BaseModel):
     fix_interval_s: float = 1.0
     location_providers: list[str] = Field(default_factory=lambda: ["gps", "network"])
     health_interval_s: float = 60.0
+    # bridge.mode_start: a `status` poll backs up the status events (they stop if the bridge
+    # app crashes mid-start). Before a retry it waits for the old session to go idle, then
+    # settles, because an immediate restart crashed the bridge app on BlueStacks.
+    mode_status_poll_s: float = 5.0
+    mode_idle_wait_s: float = 15.0
+    mode_retry_settle_s: float = 3.0
     osrm_url: str = "https://routing.openstreetmap.de/routed-foot/route/v1/foot/"
 
     @property

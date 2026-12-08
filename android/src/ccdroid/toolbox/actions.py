@@ -5,11 +5,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import Field, field_validator
 
-from ccdroid.bridge.client import REPORT_ALL_SETTING, BridgeError, BridgeMode, EventStream
+from ccdroid.bridge.client import (
+    REPORT_ALL_SETTING,
+    BridgeClient,
+    BridgeDisconnected,
+    BridgeError,
+    BridgeEvent,
+    BridgeMode,
+    BridgeStatus,
+    EventStream,
+)
 from ccdroid.location.geo import parse_latlon
 from ccdroid.models import Find, LatLon
 from ccdroid.toolbox.context import SessionContext
@@ -47,7 +57,7 @@ ACTIVE_PHASE = "active"
 class ModeStartParams(ToolParams):
     mode: str | int = "enhancer"
     wait_ready: bool = True  # wait for the status phase "Active" (a good start takes ~35 s)
-    timeout_s: float = Field(180.0, gt=0)  # per attempt
+    timeout_s: float = Field(180.0, gt=0)  # per attempt, reconnects included
     retries: int = Field(2, ge=0, le=5)  # extra attempts after a failed start
     # A game left running by an earlier session made the native start fail on BlueStacks
     # (native_initialization_rejected); a force-stopped game started cleanly.
@@ -65,24 +75,153 @@ def start_failure_reason(fields: dict[str, Any]) -> str:
     return str(fields.get("reason") or failure.get("error") or "unknown reason")
 
 
-async def wait_mode_active(events: EventStream, timeout_s: float) -> None:
-    """Return once a `status` event reports phase "Active"; raise ModeStartFailed when the
-    session finishes (or its startup fails) first, or on timeout."""
+# startup.state values the bridge reports while a fresh session is coming up.
+STARTING_STATES = frozenset({"starting", "connecting", "connected"})
 
-    async def watch() -> None:
-        async for event in events:
-            if event.name != "status":
-                continue
+
+@dataclass
+class ModeSession:
+    """Tells this start's status events from late ones of the session before it.
+
+    On bs2 a retry read the "Stopped by user" status from the previous attempt's cleanup
+    stop as its own failure. So finished or failed events count only once this session
+    has shown itself: by its `session` id when the bridge sends one, else by a running status.
+    """
+
+    session_id: str | None = None
+    seen: bool = False
+
+    def owns(self, event: BridgeEvent) -> bool:
+        event_session = event.get("session")
+        if self.session_id is not None and event_session is not None:
+            return str(event_session) == self.session_id
+        if not self.seen:
             startup = event.get("startup") or {}
-            if event.get("finished") or startup.get("state") == "failed":
-                raise ModeStartFailed(start_failure_reason(event.fields))
-            if str(event.get("phase") or "").strip().lower().startswith(ACTIVE_PHASE):
+            running = event.get("state") == "running" or event.get("running") is True
+            self.seen = not event.get("finished") and (
+                running or startup.get("state") in STARTING_STATES
+            )
+        return self.seen
+
+
+def is_active_text(text: Any) -> bool:
+    return str(text or "").strip().lower().startswith(ACTIVE_PHASE)
+
+
+def is_status_active(status: BridgeStatus) -> bool:
+    extra = status.model_extra or {}
+    return is_active_text(status.status) or is_active_text(extra.get("phase"))
+
+
+def idle_failure(status: BridgeStatus) -> ModeStartFailed:
+    startup = status.startup or {}
+    failure = startup.get("last_failure") or {}
+    reason = status.details or failure.get("error") or status.status or "not running"
+    return ModeStartFailed(f"mode is no longer running ({reason})")
+
+
+async def wait_mode_active(
+    bridge: BridgeClient,
+    events: EventStream,
+    *,
+    timeout_s: float,
+    poll_s: float = 5.0,
+    session_id: str | None = None,
+) -> None:
+    """Return once this session reaches the phase "Active"; raise ModeStartFailed when it
+    finishes or fails first, or when `timeout_s` passes (reconnects included).
+
+    Status events are the fast path. A `status` poll every `poll_s` is the fallback, because
+    the events stop for good when the bridge app crashes and its service is restarted.
+    """
+    session = ModeSession(session_id)
+
+    async def watch_events() -> None:
+        stream = events
+        try:
+            while True:
+                try:
+                    async for event in stream:
+                        if event.name != "status" or not session.owns(event):
+                            continue
+                        startup = event.get("startup") or {}
+                        if event.get("finished") or startup.get("state") == "failed":
+                            raise ModeStartFailed(start_failure_reason(event.fields))
+                        if is_active_text(event.get("phase")):
+                            return
+                except BridgeDisconnected:
+                    pass
+                # Reconnected: listen again first, then ask whether the session survived.
+                # A restarted bridge service has lost the session, so idle here is final.
+                await reconnect()
+                if stream is not events:
+                    stream.close()
+                stream = bridge.event_stream(end_on_disconnect=True)
+                with contextlib.suppress(BridgeError):
+                    status = await bridge.status()
+                    if not status.running:
+                        raise idle_failure(status)
+                    if is_status_active(status):
+                        return
+        finally:
+            if stream is not events:
+                stream.close()
+
+    async def reconnect() -> None:
+        while True:
+            with contextlib.suppress(BridgeDisconnected):
+                await bridge.wait_connected()
                 return
 
+    async def poll_status() -> None:
+        idle_polls = 0
+        while True:
+            await asyncio.sleep(poll_s)
+            # A disconnect or slow reply just skips this poll; the event watcher reconnects.
+            try:
+                status = await bridge.status()
+            except BridgeError:
+                continue
+            if status.running:
+                session.seen = True
+                idle_polls = 0
+                if is_status_active(status):
+                    return
+                continue
+            # Idle counts once this session has run, or twice in a row, in case `running`
+            # lags behind mode.start on the device.
+            idle_polls += 1
+            if session.seen or idle_polls >= 2:
+                raise idle_failure(status)
+
+    watchers = [asyncio.create_task(watch_events()), asyncio.create_task(poll_status())]
     try:
-        await asyncio.wait_for(watch(), timeout_s)
+        async with asyncio.timeout(timeout_s):
+            done, _ = await asyncio.wait(watchers, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()  # re-raises ModeStartFailed
     except TimeoutError:
         raise ModeStartFailed(f"not Active within {timeout_s:.0f} s") from None
+    finally:
+        for task in watchers:
+            task.cancel()
+        await asyncio.gather(*watchers, return_exceptions=True)
+
+
+async def wait_mode_idle(ctx: SessionContext) -> None:
+    """After a stop, wait until status reports no running mode, then settle before the next
+    mode.start; starting again right away crashed the bridge app on bs2."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + ctx.settings.mode_idle_wait_s
+    while True:
+        with contextlib.suppress(BridgeError):
+            if not (await ctx.bridge.status()).running:
+                break
+        if loop.time() >= deadline:
+            ctx.log("the previous mode still reports running; starting anyway", "warning")
+            break
+        await asyncio.sleep(min(0.5, ctx.settings.mode_idle_wait_s))
+    await asyncio.sleep(ctx.settings.mode_retry_settle_s)
 
 
 @action("bridge.mode_start", ModeStartParams)
@@ -96,33 +235,47 @@ async def bridge_mode_start(ctx: SessionContext, params: ModeStartParams) -> Non
     name = mode.name.lower()
     await ctx.runtime.connect_bridge()
     status = await ctx.bridge.status()
+    stopped = False
     if status.running:
         if status.mode == int(mode) and not params.restart:
             ctx.log(f"{name} already running")
             return
         await ctx.bridge.mode_stop(wait=True)
+        stopped = True
     attempts = 1 + params.retries
     last_error: ModeStartFailed | None = None
     for attempt in range(1, attempts + 1):
+        if stopped:
+            await wait_mode_idle(ctx)
         if params.force_stop_game:
             await ctx.adb.stop_app(ctx.settings.game_package)
         # Listen before starting so the first status events are not missed.
-        with ctx.bridge.event_stream() as events:
-            result = await ctx.bridge.mode_start(mode)
-            ctx.log(f"starting {name} (attempt {attempt}/{attempts}, {result.get('route', '?')})")
-            if not params.wait_ready:
-                return
+        with ctx.bridge.event_stream(end_on_disconnect=True) as events:
             try:
-                await wait_mode_active(events, params.timeout_s)
+                result = await ctx.bridge.mode_start(mode)
+                route = result.get("route", "?")
+                ctx.log(f"starting {name} (attempt {attempt}/{attempts}, {route})")
+                if not params.wait_ready:
+                    return
+                session_id = result.get("session")
+                await wait_mode_active(
+                    ctx.bridge,
+                    events,
+                    timeout_s=params.timeout_s,
+                    poll_s=ctx.settings.mode_status_poll_s,
+                    session_id=None if session_id is None else str(session_id),
+                )
+                ctx.log(f"{name} active")
+                return
+            except BridgeError as error:  # e.g. the bridge dropped while mode.start was pending
+                last_error = ModeStartFailed(f"mode.start: {error}")
             except ModeStartFailed as error:
                 last_error = error
-                ctx.log(f"{name} start attempt {attempt} failed: {error}", "warning")
-                ctx.count("mode_start_failures")
-                with contextlib.suppress(BridgeError):
-                    await ctx.bridge.mode_stop(wait=True)
-                continue
-        ctx.log(f"{name} active")
-        return
+        ctx.log(f"{name} start attempt {attempt} failed: {last_error}", "warning")
+        ctx.count("mode_start_failures")
+        with contextlib.suppress(BridgeError):
+            await ctx.bridge.mode_stop(wait=True)
+        stopped = True
     raise ActionError(f"{name} failed to start after {attempts} attempts: {last_error}")
 
 

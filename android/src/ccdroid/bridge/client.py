@@ -179,11 +179,19 @@ class AdbForwardEndpoint:
 class EventStream:
     """A per-consumer event queue, registered as soon as it is created.
 
-    A slow consumer drops its oldest events rather than blocking the reader.
+    A slow consumer drops its oldest events rather than blocking the reader. With
+    `end_on_disconnect`, iteration raises BridgeDisconnected when the connection drops, for
+    waiters whose events may never come (e.g. the bridge app crashed mid-start).
     """
 
-    def __init__(self, registry: set[asyncio.Queue[BridgeEvent]], maxsize: int) -> None:
+    def __init__(
+        self,
+        registry: set[asyncio.Queue[BridgeEvent]],
+        maxsize: int,
+        end_on_disconnect: bool = False,
+    ) -> None:
         self.queue: asyncio.Queue[BridgeEvent] = asyncio.Queue(maxsize)
+        self.end_on_disconnect = end_on_disconnect
         self._registry = registry
         registry.add(self.queue)
 
@@ -191,7 +199,10 @@ class EventStream:
         return self
 
     async def __anext__(self) -> BridgeEvent:
-        return await self.queue.get()
+        event = await self.queue.get()
+        if self.end_on_disconnect and event.name == CONNECTION_EVENT and not event.get("connected"):
+            raise BridgeDisconnected(str(event.get("reason") or "connection lost"))
+        return event
 
     def close(self) -> None:
         self._registry.discard(self.queue)
@@ -264,9 +275,10 @@ class BridgeClient:
         if close_endpoint is not None:
             await close_endpoint()
 
-    def event_stream(self) -> EventStream:
+    def event_stream(self, end_on_disconnect: bool = False) -> EventStream:
+        """A new stream of every event; by default it carries on across reconnects."""
         self.start()
-        return EventStream(self._event_queues, self.event_queue_size)
+        return EventStream(self._event_queues, self.event_queue_size, end_on_disconnect)
 
     async def events(self) -> AsyncIterator[BridgeEvent]:
         with self.event_stream() as stream:

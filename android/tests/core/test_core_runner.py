@@ -2,19 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
 from core_fakes import FakeAdb, FakeBridgeServer, sighting_fields
 
-from ccdroid.bridge.client import BridgeClient
+from ccdroid.bridge.client import BridgeClient, BridgeEvent
 from ccdroid.config import Settings
 from ccdroid.models import DeviceState, EventKind, PlatformEvent, Run, RunState, SetupCheck
 from ccdroid.platform import CorePlatform
 from ccdroid.recipes import ParamError
 from ccdroid.runs import RunStartError
+from ccdroid.toolbox.actions import ModeSession
 
 ROUTE = "ring:40.7829,-73.9654,150"
 
@@ -27,48 +29,121 @@ async def wait_until(condition: Callable[[], bool], timeout_s: float = 3.0) -> N
         await asyncio.sleep(0.01)
 
 
-@pytest.fixture
-async def platform(tmp_path: Path, bridge_server: FakeBridgeServer) -> AsyncIterator[CorePlatform]:
-    pending: set[asyncio.Task[None]] = set()
-    start_outcomes = bridge_server.start_outcomes
+@dataclass
+class FakeMode:
+    """The bridge's mode state behind `status`, `mode.start` and `mode.stop`.
 
-    def mode_start(args: dict[str, Any]) -> dict[str, Any]:
-        # Script per attempt: "fail" ends the session like the device's first cold start did.
-        outcome = start_outcomes.pop(0) if start_outcomes else "active"
+    `bridge_server.start_outcomes` scripts each mode.start:
+    - "active" (default): status events Preparing, then Active.
+    - "fail": the native start fails and the session finishes, as on the first cold start.
+    - "fail_lingering": like "fail", but `status` reports running until mode.stop (and
+      `stop_lag_s` after it), like a slow native teardown.
+    - "stale": a late "Stopped by user" from the previous session arrives first, then Active.
+    - "crash": the bridge app dies after replying; its restarted service is idle and silent.
+    - "quiet": the session goes Active but sends no status events (only `status` shows it).
+    - "hang": the session never gets past Preparing and sends no events.
+    - "vanish": the session quietly goes idle with no event and no disconnect.
+    """
 
-        async def report() -> None:
-            await asyncio.sleep(0.02)
-            await bridge_server.emit(
-                "status", state="running", mode=args["mode"], phase="Preparing game visuals…"
-            )
-            if outcome == "fail":
-                await bridge_server.emit(
-                    "status",
-                    state="idle",
-                    mode=args["mode"],
-                    finished=True,
-                    reason="Native startup failed: native_initialization_rejected",
-                    startup={"state": "failed", "attempts": 10, "failures": 10},
-                )
-            else:
-                await bridge_server.emit(
-                    "status",
-                    state="running",
-                    mode=args["mode"],
-                    phase="Active",
-                    startup={"state": "connected"},
-                )
+    server: FakeBridgeServer
+    running: bool = False
+    phase: str | None = None
+    # mode.stop leaves the old session "running" this long, like a slow native teardown.
+    stop_lag_s: float = 0.0
+    idle_at: float | None = None
+    start_times: list[float] = field(default_factory=list)
+    pending: set[asyncio.Task[None]] = field(default_factory=set)
 
-        task = asyncio.get_running_loop().create_task(report())
-        pending.add(task)
-        task.add_done_callback(pending.discard)
+    def install(self) -> None:
+        handlers = self.server.handlers
+        handlers["status"] = self.status
+        handlers["mode.start"] = self.start
+        handlers["mode.stop"] = self.stop
+
+    def status(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self.running and self.idle_at is None:
+            self.idle_at = asyncio.get_running_loop().time()
+        return {"running": self.running, "mode": 5 if self.running else None, "status": self.phase}
+
+    def start(self, args: dict[str, Any]) -> dict[str, Any]:
+        outcomes = self.server.start_outcomes
+        outcome = outcomes.pop(0) if outcomes else "active"
+        self.start_times.append(asyncio.get_running_loop().time())
+        self.running, self.phase = True, "Preparing game visuals…"
+        if outcome == "quiet":
+            self.phase = "Active"
+        elif outcome in ("crash", "vanish"):
+            self.running = False
+        self.later(self.report(args["mode"], outcome))
         return {"mode": args["mode"], "route": "app"}
 
-    bridge_server.handlers["mode.start"] = mode_start
-    bridge_server.handlers["mode.stop"] = lambda args: {"was_running": True, "stopped": True}
+    def stop(self, args: dict[str, Any]) -> dict[str, Any]:
+        was_running = self.running
+        self.idle_at = None  # the next not-running status marks when this stop finished
+        if self.stop_lag_s:
+            self.later(self.go_idle_after(self.stop_lag_s))
+        else:
+            self.running, self.phase = False, None
+        return {"was_running": was_running, "stopped": True}
+
+    async def go_idle_after(self, delay_s: float) -> None:
+        await asyncio.sleep(delay_s)
+        self.running, self.phase = False, None
+
+    async def report(self, mode: int, outcome: str) -> None:
+        await asyncio.sleep(0.02)
+        emit = self.server.emit
+        if outcome == "crash":
+            await self.server.drop_clients()
+            return
+        if outcome in ("quiet", "hang", "vanish"):
+            return
+        if outcome == "stale":
+            await emit("status", state="idle", mode=mode, finished=True, reason="Stopped by user")
+        await emit("status", state="running", mode=mode, phase="Preparing game visuals…")
+        if outcome in ("fail", "fail_lingering"):
+            if outcome == "fail":
+                self.running, self.phase = False, None
+            await emit(
+                "status",
+                state="idle",
+                mode=mode,
+                finished=True,
+                reason="Native startup failed: native_initialization_rejected",
+                startup={"state": "failed", "attempts": 10, "failures": 10},
+            )
+        else:
+            self.phase = "Active"
+            await emit(
+                "status", state="running", mode=mode, phase="Active", startup={"state": "connected"}
+            )
+
+    def later(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self.pending.add(task)
+        task.add_done_callback(self.pending.discard)
+
+
+@pytest.fixture
+def fake_mode(bridge_server: FakeBridgeServer) -> FakeMode:
+    mode = FakeMode(bridge_server)
+    mode.install()
+    return mode
+
+
+@pytest.fixture
+async def platform(
+    tmp_path: Path, bridge_server: FakeBridgeServer, fake_mode: FakeMode
+) -> AsyncIterator[CorePlatform]:
     devices = [{"id": "bs1", "serial": "127.0.0.1:5555", "kind": "bluestacks_air"}]
     (tmp_path / "devices.json").write_text(json.dumps(devices))
-    settings = Settings(data_dir=tmp_path, fix_interval_s=0.02)
+    settings = Settings(
+        data_dir=tmp_path,
+        fix_interval_s=0.02,
+        mode_status_poll_s=0.05,
+        mode_idle_wait_s=1.0,
+        mode_retry_settle_s=0.05,
+    )
     adb = FakeAdb()
     core = CorePlatform(
         settings,
@@ -245,6 +320,91 @@ async def test_mode_start_gives_up_after_three_failed_attempts(
     assert "failed to start after 3 attempts" in finished.error
     assert "native_initialization_rejected" in finished.error
     assert len(bridge_server.commands("mode.start")) == 3
+
+
+async def test_mode_start_ignores_a_stale_finished_status(
+    platform: CorePlatform, bridge_server: FakeBridgeServer
+) -> None:
+    # bs2: a retry read the previous session's "Stopped by user" as its own failure.
+    bridge_server.start_outcomes.extend(["stale"])
+    run = await platform.runs.start("patrol", ["bs1"], {"route": ROUTE})
+    await wait_until(lambda: platform.devices.runtime("bs1").spoofer.walking)
+    assert len(bridge_server.commands("mode.start")) == 1
+    assert "mode_start_failures" not in run.counters.get("bs1", {})
+    await platform.runs.stop(run.id)
+
+
+async def test_mode_start_retries_when_the_bridge_restarts_mid_wait(
+    platform: CorePlatform, bridge_server: FakeBridgeServer
+) -> None:
+    # bs2: the bridge app crashed after mode.start; its restarted service never reported back.
+    bridge_server.start_outcomes.extend(["crash"])
+    run = await platform.runs.start("patrol", ["bs1"], {"route": ROUTE})
+    await wait_until(lambda: platform.devices.runtime("bs1").spoofer.walking)
+    assert bridge_server.connections >= 2
+    assert len(bridge_server.commands("mode.start")) == 2
+    assert run.counters["bs1"]["mode_start_failures"] == 1
+    await platform.runs.stop(run.id)
+
+
+async def test_mode_start_polls_status_when_no_events_arrive(
+    platform: CorePlatform, bridge_server: FakeBridgeServer
+) -> None:
+    bridge_server.start_outcomes.extend(["quiet"])
+    run = await platform.runs.start("patrol", ["bs1"], {"route": ROUTE})
+    await wait_until(lambda: platform.devices.runtime("bs1").spoofer.walking)
+    assert len(bridge_server.commands("mode.start")) == 1
+    await platform.runs.stop(run.id)
+
+
+async def test_mode_start_retries_when_status_polls_find_the_session_gone(
+    platform: CorePlatform, bridge_server: FakeBridgeServer
+) -> None:
+    bridge_server.start_outcomes.extend(["vanish"])
+    run = await platform.runs.start("patrol", ["bs1"], {"route": ROUTE})
+    await wait_until(lambda: platform.devices.runtime("bs1").spoofer.walking)
+    assert bridge_server.connections == 1
+    assert len(bridge_server.commands("mode.start")) == 2
+    assert run.counters["bs1"]["mode_start_failures"] == 1
+    await platform.runs.stop(run.id)
+
+
+async def test_retry_waits_until_idle_and_settles_before_starting_again(
+    platform: CorePlatform, bridge_server: FakeBridgeServer, fake_mode: FakeMode
+) -> None:
+    fake_mode.stop_lag_s = 0.2
+    bridge_server.start_outcomes.extend(["fail_lingering"])
+    run = await platform.runs.start("patrol", ["bs1"], {"route": ROUTE})
+    await wait_until(lambda: platform.devices.runtime("bs1").spoofer.walking)
+    first_start, second_start = fake_mode.start_times
+    assert fake_mode.idle_at is not None
+    assert second_start - first_start >= 0.2  # waited out the slow teardown
+    settle_s = platform.settings.mode_retry_settle_s
+    assert second_start - fake_mode.idle_at >= settle_s * 0.9
+    await platform.runs.stop(run.id)
+
+
+async def test_stop_cancels_a_run_stuck_waiting_for_active(
+    platform: CorePlatform, bridge_server: FakeBridgeServer
+) -> None:
+    bridge_server.start_outcomes.extend(["hang"])
+    run = await platform.runs.start("patrol", ["bs1"], {"route": ROUTE})
+    await bridge_server.wait_for_command("mode.start")
+    await asyncio.sleep(0.2)
+    assert run.current_step["bs1"].startswith("4/5")
+    stopped = await asyncio.wait_for(platform.runs.stop(run.id), 3)
+    assert stopped.state == RunState.STOPPED
+    assert platform.devices.get("bs1").run_id is None
+
+
+def test_mode_session_matches_by_session_id_or_a_running_status() -> None:
+    by_id = ModeSession("s2")
+    assert not by_id.owns(BridgeEvent("status", {"session": "s1", "finished": True}))
+    assert by_id.owns(BridgeEvent("status", {"session": "s2", "finished": True}))
+    by_state = ModeSession()
+    assert not by_state.owns(BridgeEvent("status", {"state": "idle", "finished": True}))
+    assert by_state.owns(BridgeEvent("status", {"state": "running", "phase": "Preparing"}))
+    assert by_state.owns(BridgeEvent("status", {"state": "idle", "finished": True}))
 
 
 async def test_failed_step_fails_the_run(
