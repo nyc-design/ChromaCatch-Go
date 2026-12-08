@@ -25,6 +25,25 @@ uv run ccdroid serve          # dashboard on http://0.0.0.0:8790
 uv run pytest
 ```
 
+## Configuration
+
+Settings come from `ccdroid.toml`, or the file named by `$CCDROID_CONFIG`. Data such as devices, routes and history lives in `~/.ccdroid`. This is the file used on the Mac:
+
+```toml
+adb_path = "/opt/homebrew/bin/adb"
+public_url = "http://<mac>.<tailnet>.ts.net:8790"   # ntfy links and the Resume button point here
+location_providers = ["gps"]                        # only gps has been verified on BlueStacks Air
+[ntfy]
+topic = "<topic>"                                   # Resume via ntfy listens on "<topic>-ctl"
+```
+
+## Device pitfalls
+
+- The `safe_settings` setup check must pass before a run. SilphMod's "Fix error 12" and "Hide trainer name" hooks crash the game on BlueStacks. Its `enh.skipScenes` option makes every Enhancer start fail with `native_initialization_rejected`. The check's Fix button turns all three off.
+- The Wild Scanner only reports Pokémon that pass its trait filters. Set the recipe parameter `report_all` to make the bridge send a `scan` event for every checked Pokémon, so rules such as `iv60 *` or `any Galarian Zapdos` can match.
+- The bridge does not know despawn times on game 0.439.0 yet, so `despawn_at` is usually empty.
+- The SilphMod fork and its Bridge API are documented in the private repo `nyc-design/SilphMod-Bridge` (`docs/bridge-api.md`).
+
 ## Server and dashboard (`src/ccdroid/server/`)
 
 `create_app(platform, settings)` serves the REST API under `/api`, the event WebSocket `/api/events`, and the NiceGUI dashboard at `/`, all from one process. History lives in `data_dir/ccdroid.sqlite` (`ccdroid.store`), and finds are pushed to ntfy (`ccdroid.alerts.ntfy`).
