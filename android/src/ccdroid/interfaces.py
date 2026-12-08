@@ -64,10 +64,22 @@ class RunManager(Protocol):
 
 
 class Platform(Protocol):
-    bus: EventBus
-    devices: DeviceManager
-    recipes: RecipeRegistry
-    runs: RunManager
+    # Read-only properties, so implementations may use their concrete manager types.
+    @property
+    def bus(self) -> EventBus: ...
+
+    @property
+    def devices(self) -> DeviceManager: ...
+
+    @property
+    def recipes(self) -> RecipeRegistry: ...
+
+    @property
+    def runs(self) -> RunManager: ...
+
+    def routes(self) -> list[str]:
+        """Names of saved routes, offered by the dashboard for ROUTE parameters."""
+        ...
 
     async def start(self) -> None: ...
 

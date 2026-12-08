@@ -663,7 +663,15 @@ class DashboardPage:
             case ParamType.LATLON:
                 field = ui.input(title, value=value, placeholder="40.758896,-73.985130")
             case ParamType.ROUTE:
-                field = ui.input(title, value=value, placeholder="saved route name")
+                # new_value_mode lets the user type a route name that is not saved yet.
+                routes = self.platform.routes()
+                field = ui.select(
+                    routes,
+                    label=title,
+                    value=value if value in routes else None,
+                    with_input=True,
+                    new_value_mode="add-unique",
+                )
             case _:
                 field = ui.input(title, value=value)
         field.classes("w-full").mark(f"param-{spec.name}")

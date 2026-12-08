@@ -317,7 +317,7 @@ class FakePlatform:
     def __init__(self, *, seed: bool = True, simulate: bool = False) -> None:
         self.bus = EventBus()
         # The fake_* attributes keep the concrete types (with test helpers); the Protocol-typed
-        # ones are what the server sees. Platform's attributes are mutable, hence invariant.
+        # ones are what the server sees.
         self.fake_devices = FakeDeviceManager(self.bus)
         self.fake_recipes = FakeRecipeRegistry()
         self.fake_runs = FakeRunManager(self.bus, self.fake_devices, self.fake_recipes)
@@ -331,6 +331,9 @@ class FakePlatform:
         self._random = random.Random(7)
         if seed:
             self._seed()
+
+    def routes(self) -> list[str]:
+        return ["midtown-loop", "central-park-loop"]
 
     def _seed(self) -> None:
         self.fake_devices.put(

@@ -135,7 +135,10 @@ async def test_user_fixes_a_check_and_launches_a_run(dashboard_context: Dashboar
 
         user.find("Launch").click()
         await user.should_see("Walk a saved route and hold on any target find.")
-        user.find(marker="param-route").type("loop1")
+        route_select = user.find(marker="param-route").elements.pop()
+        assert isinstance(route_select, ui.select)
+        assert "midtown-loop" in route_select.options
+        route_select.value = "midtown-loop"
         device_select = user.find(marker="device-select").elements.pop()
         assert isinstance(device_select, ui.select)
         assert set(device_select.options) == {"bs1", "pixel"}
@@ -146,7 +149,7 @@ async def test_user_fixes_a_check_and_launches_a_run(dashboard_context: Dashboar
         [run] = platform.runs.list()
         assert run.device_ids == ["bs1"]
         assert run.params == {
-            "route": "loop1",
+            "route": "midtown-loop",
             "targets": ["shiny Latias"],
             "speed_kmh": 9.0,
             "hold_on_find": True,
