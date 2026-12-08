@@ -71,7 +71,7 @@ async def test_all_checks_pass_on_a_healthy_device(safe_bridge: FakeBridgeServer
 async def test_unsafe_settings_and_missing_magisk_grant_are_fixable(
     bridge_server: FakeBridgeServer,
 ) -> None:
-    # hideTrainerName defaults to true in SilphMod when it was never written.
+    # hideTrainerName and enh.skipScenes default to true in SilphMod when never written.
     bridge_server.handlers["settings.get"] = lambda args: {"values": {"enh.fixLocation": True}}
     adapter = adapter_for(DeviceKind.ROOTED_PHONE, Settings(), connector_for(bridge_server))
     adb = healthy_adb(magisk_policy="")
@@ -79,7 +79,8 @@ async def test_unsafe_settings_and_missing_magisk_grant_are_fixable(
     assert not report.passed("bridge_root") and report.get("bridge_root").fixable  # type: ignore[union-attr]
     unsafe = report.get("safe_settings")
     assert unsafe is not None and not unsafe.ok and "enh.fixLocation" in unsafe.detail
-    assert "hideTrainerName" in unsafe.detail
+    assert "hideTrainerName" in unsafe.detail and "enh.skipScenes" in unsafe.detail
+    assert "engine.lightGraphics.5" not in unsafe.detail  # already off by default
 
     await adapter.fix(adb, "bridge_root")
     assert adb.shell_commands[-1] == (

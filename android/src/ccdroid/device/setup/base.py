@@ -23,6 +23,8 @@ from ccdroid.models import DeviceKind, SetupCheck
 BRIDGE_SERVICE = "dev.silphmod.bridge.BridgeService"
 # "Fix error 12" and "Hide trainer name" early hooks crashed the game at startup on
 # BlueStacks Air (game 0.439.0); the game accepts test-provider fixes without them.
+# "Skip scenes" runs the appearance bootstrap ~250 ms after launch, which BlueStacks rejects
+# (native_initialization_rejected); with it off Enhancer went Active first try on bs2.
 SAFE_SETTINGS: dict[str, bool] = {
     "fixLocation": False,
     "enh.fixLocation": False,
@@ -31,10 +33,20 @@ SAFE_SETTINGS: dict[str, bool] = {
     "hideTrainerName": False,
     "enh.hideTrainerName": False,
     "hunting.hideTrainerName": False,
+    "enh.skipScenes": False,
+    "engine.lightGraphics.5": False,  # Enhancer (mode 5)
 }
 # What SilphMod assumes when a key was never written (NativeSettings defaults).
 SAFE_SETTINGS_APP_DEFAULTS: dict[str, bool] = {
-    key: key.endswith("hideTrainerName") for key in SAFE_SETTINGS
+    "fixLocation": False,
+    "enh.fixLocation": False,
+    "hunting.fixLocation": False,
+    "raid.fixLocation": False,
+    "hideTrainerName": True,
+    "enh.hideTrainerName": True,
+    "hunting.hideTrainerName": True,
+    "enh.skipScenes": True,
+    "engine.lightGraphics.5": False,
 }
 
 BridgeConnector = Callable[[Adb], AbstractAsyncContextManager[BridgeClient]]
@@ -90,7 +102,7 @@ CHECK_TITLES: dict[str, str] = {
     "bridge_app": "SilphMod Bridge installed",
     "bridge_root": "Bridge app granted root in Magisk",
     "bridge": "Bridge socket reachable",
-    "safe_settings": "Fix error 12 / Hide trainer name off",
+    "safe_settings": "Fix error 12 / Hide trainer name / Skip scenes off",
     "location": "Test location provider usable",
 }
 
